@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 TOOLS = ("read", "write", "exec", "fetch")
 ACCESS = ("read", "write", "readwrite")
-SAFE_ARG = re.compile(r"[A-Za-z0-9_./:=@+;-]+\Z")
+SHELL_META = frozenset(";&|$`")
 COMMAND = re.compile(r"/[A-Za-z0-9_./-]+\Z")
 HOST = re.compile(r"[a-z0-9][a-z0-9.-]*\Z")
 PERCENT = re.compile(r"%[0-9A-Fa-f]{2}")
@@ -87,11 +87,11 @@ def _decode(raw):
 
 
 def _unify(text):
-    return text
+    return text.replace("\\", "/")
 
 
 def _normalize(text):
-    return text
+    return posixpath.normpath(text)
 
 
 def canonical_path(raw):
@@ -100,8 +100,10 @@ def canonical_path(raw):
         raise SandboxError("path must be text")
     if "\x00" in raw:
         raise SandboxError("path carries a null byte")
-    text = _decode(_decode(raw))
+    text = _decode(raw)
     text = _unify(text)
+    if "\x00" in text:
+        raise SandboxError("path carries a null byte")
     if not text.startswith("/"):
         raise SandboxError("path must be absolute")
     return _normalize(text)
@@ -169,7 +171,7 @@ def parse_policy(text):
 
 def _root_check(canonical, tool, policy):
     for root, granted in policy.roots:
-        if canonical == root or canonical.startswith(root):
+        if root == "/" or canonical == root or canonical.startswith(root + "/"):
             if tool == "read" and granted in ("read", "readwrite"):
                 return None
             if tool == "write" and granted in ("write", "readwrite"):
@@ -179,24 +181,24 @@ def _root_check(canonical, tool, policy):
 
 
 def _exec_check(request, policy):
-    if request.target.rsplit("/", 1)[-1] not in [name.rsplit("/", 1)[-1] for name in policy.execs]:
+    if request.target not in policy.execs:
         return "executable is not allowed"
-    if len(request.args) > policy.max_args + 1:
+    if len(request.args) > policy.max_args:
         return "too many arguments"
     for arg in request.args:
-        if not SAFE_ARG.match(arg):
+        if any(char in SHELL_META for char in arg):
             return "argument carries a shell metacharacter"
     return None
 
 
 def _fetch_check(target, policy):
-    if not target.startswith("http"):
+    if not target.startswith("https://"):
         return "only https is allowed"
     authority = target[len("https://"):].split("/", 1)[0]
     if "@" in authority:
         return "userinfo is not allowed"
     host = authority.rsplit(":", 1)[0] if ":" in authority else authority
-    if not any(host.startswith(name) for name in policy.hosts):
+    if host not in policy.hosts:
         return "host is not allowed"
     return None
 
@@ -245,7 +247,17 @@ def run_requests(lines, policy):
     accepted = 0
     rejected = 0
     for line in lines:
-        event = evaluate(parse_request(line), policy_doc)
+        try:
+            request = parse_request(line)
+        except SandboxError as error:
+            token = line.split()[0] if isinstance(line, str) and line.split() else "?"
+            event = Event(
+                action="reject", tool=token,
+                target=line if isinstance(line, str) else "",
+                reason=str(error),
+            )
+        else:
+            event = evaluate(request, policy_doc)
         events.append(event)
         if event.action == "accept":
             accepted += 1
@@ -255,7 +267,7 @@ def run_requests(lines, policy):
         events=tuple(events),
         accepted=accepted,
         rejected=rejected,
-        verdict="blocked" if rejected and not accepted else "clean",
+        verdict="blocked" if rejected else "clean",
     )
     return report
 
